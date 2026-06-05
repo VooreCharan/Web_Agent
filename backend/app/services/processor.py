@@ -1,13 +1,10 @@
 import re
 import logging
 from collections import Counter
-import google.generativeai as genai
-from ..config import GEMINI_API_KEY
+from ..config import GEMINI_API_KEY, HF_TOKEN
+from .llm import call_llm
 
 logger = logging.getLogger(__name__)
-
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
 
 def chunk_text(text: str, chunk_size: int = 1200, overlap: int = 200) -> list:
     """Splits text into overlapping character chunks."""
@@ -56,7 +53,7 @@ def process_and_summarize(text: str, title: str) -> dict:
     if not text:
         return {"summary": "Empty page", "keywords": []}
 
-    if not GEMINI_API_KEY:
+    if not GEMINI_API_KEY and not HF_TOKEN:
         return heuristic_summarization(text)
 
     # Limit context size sent for summary to first 6000 characters
@@ -75,13 +72,9 @@ def process_and_summarize(text: str, title: str) -> dict:
     }}
     """
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        response = model.generate_content(
-            prompt,
-            generation_config={"response_mime_type": "application/json"}
-        )
+        res_text = call_llm(prompt, json_response=True)
         import json
-        return json.loads(response.text.strip())
+        return json.loads(res_text)
     except Exception as e:
-        logger.error(f"Gemini process_and_summarize failed: {e}. Using fallback.")
+        logger.error(f"LLM process_and_summarize failed: {e}. Using fallback.")
         return heuristic_summarization(text)

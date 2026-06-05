@@ -1,13 +1,9 @@
 import json
 import logging
-import google.generativeai as genai
-from ..config import GEMINI_API_KEY
+from ..config import GEMINI_API_KEY, HF_TOKEN
+from .llm import call_llm
 
 logger = logging.getLogger(__name__)
-
-# Configure Gemini
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
 
 def rule_based_fallback(query: str) -> dict:
     """Keyword-based classification fallback if Gemini API is unavailable."""
@@ -55,13 +51,15 @@ def rule_based_fallback(query: str) -> dict:
     return {
         "intent": intent,
         "actionable": actionable,
+        "needs_new_search": True,
+        "search_queries": [query],
         "entities": entities
     }
 
 def detect_intent(query: str, chat_history: list = None) -> dict:
     """Classifies user queries into standard intents and extracts entities."""
-    if not GEMINI_API_KEY:
-        logger.warning("GEMINI_API_KEY not found. Using rule-based intent fallback.")
+    if not GEMINI_API_KEY and not HF_TOKEN:
+        logger.warning("No LLM credentials found. Using rule-based intent fallback.")
         return rule_based_fallback(query)
 
     history_context = ""
@@ -82,6 +80,11 @@ def detect_intent(query: str, chat_history: list = None) -> dict:
     Classify the query into one of the intents. Set 'actionable' to true if the intent is job_search, product_search, event_search, or service_search.
     Extract key search entities such as role, location, timeframe, budget, product, event_type, etc.
 
+    Instructions for search routing & query rewriting:
+    1. Determine if this request requires executing a NEW Google search (e.g. the user is introducing a new topic, a new job search, a new product search, or asking for new information not covered in previous search results in the history). If so, set 'needs_new_search' to true.
+    2. If the user is asking to filter, narrow down, sort, compare, list, or ask questions about the products/jobs/information that were ALREADY discovered and discussed in previous turns of this conversation history, set 'needs_new_search' to false.
+    3. Generate an array of up to 2 distinct search queries ('search_queries') that can be sent to Google to search in parallel if a new search is needed, resolving pronouns and incorporating context from history if it is a follow-up query. If 'needs_new_search' is false, this can contain the user's original query.
+
     Context/History:
     {history_context}
 
@@ -92,6 +95,8 @@ def detect_intent(query: str, chat_history: list = None) -> dict:
     {{
         "intent": "intent_name",
         "actionable": true/false,
+        "needs_new_search": true/false,
+        "search_queries": ["query1", "query2"],
         "entities": {{
             "role": "string or null",
             "location": "string or null",
@@ -104,12 +109,8 @@ def detect_intent(query: str, chat_history: list = None) -> dict:
     """
 
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        response = model.generate_content(
-            prompt,
-            generation_config={"response_mime_type": "application/json"}
-        )
-        return json.loads(response.text.strip())
+        res_text = call_llm(prompt, json_response=True)
+        return json.loads(res_text)
     except Exception as e:
-        logger.error(f"Gemini Intent Detection failed: {e}. Falling back to rules.")
+        logger.error(f"LLM Intent Detection failed: {e}. Falling back to rules.")
         return rule_based_fallback(query)

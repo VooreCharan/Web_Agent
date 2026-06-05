@@ -1,12 +1,9 @@
 import json
 import logging
-import google.generativeai as genai
-from ..config import GEMINI_API_KEY
+from ..config import GEMINI_API_KEY, HF_TOKEN
+from .llm import call_llm
 
 logger = logging.getLogger(__name__)
-
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
 
 def generate_mock_answer(query: str, intent: str, ranked_sources: list) -> dict:
     """Generates a structured mock answer if the Gemini API key is missing."""
@@ -46,7 +43,7 @@ def generate_answer(query: str, intent: str, ranked_sources: list, chat_history:
             "sources": []
         }
 
-    if not GEMINI_API_KEY:
+    if not GEMINI_API_KEY and not HF_TOKEN:
         return generate_mock_answer(query, intent, ranked_sources)
 
     # Prepare sources context
@@ -81,6 +78,7 @@ def generate_answer(query: str, intent: str, ranked_sources: list, chat_history:
     3. Break down the answer into structured Markdown: a Summary, Key Insights (with bullet-points), and any relevant background.
     4. Focus heavily on details provided in the sources (salary, specifications, locations, facts).
     5. Maintain a professional, objective tone.
+    6. Double quotes inside the JSON string values (especially inside the "answer" field) MUST be escaped properly as \" to ensure valid JSON format.
 
     Return ONLY a JSON object matching this schema:
     {{
@@ -89,19 +87,15 @@ def generate_answer(query: str, intent: str, ranked_sources: list, chat_history:
             {{
                 "title": "Title of Source 1",
                 "url": "URL of Source 1",
-                "relevance": 95 (relevance percentage score 0-100)
+                "relevance": 95
             }}
         ]
     }}
     """
 
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        response = model.generate_content(
-            prompt,
-            generation_config={"response_mime_type": "application/json"}
-        )
-        return json.loads(response.text.strip())
+        res_text = call_llm(prompt, json_response=True)
+        return json.loads(res_text)
     except Exception as e:
-        logger.error(f"Failed to generate answer with Gemini: {e}. Falling back to mock generator.")
+        logger.error(f"Failed to generate answer: {e}. Falling back to mock generator.")
         return generate_mock_answer(query, intent, ranked_sources)

@@ -41,6 +41,39 @@ app.add_middleware(
 def health_check():
     return {"status": "ok", "message": "Service is healthy"}
 
+def get_conversation_sources(db: Session, conv_id: str) -> list:
+    """Retrieves unique CrawledSource records previously discovered in searches for this conversation."""
+    if not conv_id:
+        return []
+        
+    searches = db.query(Search).filter(Search.conversation_id == conv_id).all()
+    urls = []
+    for s in searches:
+        if isinstance(s.results, list):
+            for res in s.results:
+                link = res.get("link")
+                if link:
+                    urls.append(link)
+                    
+    if not urls:
+        return []
+        
+    unique_urls = list(set(urls))
+    cached_sources = db.query(CrawledSource).filter(CrawledSource.url.in_(unique_urls)).all()
+    
+    crawled_docs = []
+    for rank, cached in enumerate(cached_sources):
+        crawled_docs.append({
+            "url": cached.url,
+            "domain": cached.domain,
+            "title": cached.title,
+            "page_content": cached.page_content,
+            "summary": cached.summary,
+            "publication_date": cached.publication_date.isoformat() if cached.publication_date else None,
+            "search_rank": rank + 1
+        })
+    return crawled_docs
+
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
     """Standard POST /chat endpoint executing the full AI Crawler and Answer pipeline."""
@@ -83,82 +116,95 @@ async def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
         user_msg.entities = entities
         db.commit()
 
-        # 3. SerpAPI Web Search
-        # Enhance query with entities if possible
-        search_query = request.message
-        if intent == "job_search" and entities.get("role"):
-            role = entities.get("role")
-            loc = entities.get("location", "")
-            search_query = f"{role} jobs {loc}".strip()
-        elif intent == "product_search" and entities.get("product"):
-            search_query = f"best {entities.get('product')} reviews 2026"
-            
-        logger.info(f"Searching web for: {search_query}")
-        search_urls = search_web(search_query)
-
-        # Save Search to DB
-        search_record = Search(
-            conversation_id=conv_id,
-            query=search_query,
-            results=search_urls
-        )
-        db.add(search_record)
-        db.commit()
-
-        # 4. Crawl discovered websites (crawl top 6 URLs for performance/speed)
+        # Check if we can reuse the conversation cache (bypass SerpAPI search and crawling)
+        needs_new_search = intent_data.get("needs_new_search", True)
         crawled_docs = []
-        for rank, item in enumerate(search_urls[:6]):
-            url = item.get("link")
-            if not url:
-                continue
+        
+        if not needs_new_search and request.conversation_id:
+            logger.info(f"Reusing conversation cache for conversation {request.conversation_id}")
+            crawled_docs = get_conversation_sources(db, request.conversation_id)
+            
+        if not crawled_docs:
+            needs_new_search = True  # Force new search if no cached docs exist
+            
+            # 3. SerpAPI Web Search (Multi-Query Search Expansion)
+            search_queries = intent_data.get("search_queries")
+            if not search_queries:
+                search_queries = [intent_data.get("search_query", request.message)]
                 
-            # Check cache in DB first
-            cached = db.query(CrawledSource).filter(CrawledSource.url == url).first()
-            if cached:
-                logger.info(f"Retrieved cached site: {url}")
-                crawled_docs.append({
-                    "url": cached.url,
-                    "domain": cached.domain,
-                    "title": cached.title,
-                    "page_content": cached.page_content,
-                    "summary": cached.summary,
-                    "publication_date": cached.publication_date.isoformat() if cached.publication_date else None,
-                    "search_rank": rank + 1
-                })
-            else:
-                # Crawl page
-                crawl_data = await crawl_url(url)
-                
-                # Process summary
-                processed = process_and_summarize(crawl_data["body_text"], crawl_data["title"])
-                domain = urllib.parse.urlparse(url).netloc
-                
-                # Save to cache table
-                new_source = CrawledSource(
-                    url=url,
-                    domain=domain,
-                    title=crawl_data["title"],
-                    page_content=crawl_data["body_text"],
-                    summary=processed.get("summary", ""),
-                    keywords=processed.get("keywords", []),
-                    search_rank=rank + 1,
-                    publication_date=None # Could attempt to parse pub date
-                )
-                db.add(new_source)
-                try:
-                    db.commit()
-                except Exception:
-                    db.rollback()  # In case URL crawled concurrently
+            all_search_urls = []
+            seen_links = set()
+            for sq in search_queries[:2]:  # Limit to top 2 queries for speed
+                logger.info(f"Searching web for: {sq}")
+                urls = search_web(sq)
+                for item in urls:
+                    link = item.get("link")
+                    if link and link not in seen_links:
+                        seen_links.add(link)
+                        all_search_urls.append(item)
+
+            # Save Search to DB
+            search_record = Search(
+                conversation_id=conv_id,
+                query=", ".join(search_queries),
+                results=all_search_urls
+            )
+            db.add(search_record)
+            db.commit()
+
+            # 4. Crawl discovered websites (crawl top 8 unique URLs)
+            for rank, item in enumerate(all_search_urls[:8]):
+                url = item.get("link")
+                if not url:
+                    continue
                     
-                crawled_docs.append({
-                    "url": url,
-                    "domain": domain,
-                    "title": crawl_data["title"],
-                    "page_content": crawl_data["body_text"],
-                    "summary": processed.get("summary", ""),
-                    "publication_date": None,
-                    "search_rank": rank + 1
-                })
+                # Check cache in DB first
+                cached = db.query(CrawledSource).filter(CrawledSource.url == url).first()
+                if cached:
+                    logger.info(f"Retrieved cached site: {url}")
+                    crawled_docs.append({
+                        "url": cached.url,
+                        "domain": cached.domain,
+                        "title": cached.title,
+                        "page_content": cached.page_content,
+                        "summary": cached.summary,
+                        "publication_date": cached.publication_date.isoformat() if cached.publication_date else None,
+                        "search_rank": rank + 1
+                    })
+                else:
+                    # Crawl page
+                    crawl_data = await crawl_url(url)
+                    
+                    # Process summary
+                    processed = process_and_summarize(crawl_data["body_text"], crawl_data["title"])
+                    domain = urllib.parse.urlparse(url).netloc
+                    
+                    # Save to cache table
+                    new_source = CrawledSource(
+                        url=url,
+                        domain=domain,
+                        title=crawl_data["title"],
+                        page_content=crawl_data["body_text"],
+                        summary=processed.get("summary", ""),
+                        keywords=processed.get("keywords", []),
+                        search_rank=rank + 1,
+                        publication_date=None
+                    )
+                    db.add(new_source)
+                    try:
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+                        
+                    crawled_docs.append({
+                        "url": url,
+                        "domain": domain,
+                        "title": crawl_data["title"],
+                        "page_content": crawl_data["body_text"],
+                        "summary": processed.get("summary", ""),
+                        "publication_date": None,
+                        "search_rank": rank + 1
+                    })
 
         # 5. Relevance Ranking
         ranked_docs = rank_sources(request.message, crawled_docs)
@@ -263,70 +309,89 @@ async def chat_stream_endpoint(request: ChatRequest, db: Session = Depends(get_d
             user_msg.entities = entities
             db.commit()
 
-            # Step 3: Web Search
-            search_msg = f"Executing Google search for {intent.replace('_', ' ')}..."
-            yield f"data: {json.dumps({'event': 'progress', 'message': search_msg})}\n\n"
-            search_query = request.message
-            if intent == "job_search" and entities.get("role"):
-                search_query = f"{entities.get('role')} jobs {entities.get('location', '')}".strip()
-            elif intent == "product_search" and entities.get("product"):
-                search_query = f"best {entities.get('product')} reviews 2026"
-
-            search_urls = search_web(search_query)
-            search_record = Search(conversation_id=conv_id, query=search_query, results=search_urls)
-            db.add(search_record)
-            db.commit()
-
-            yield f"data: {json.dumps({'event': 'progress', 'message': f'Discovered {len(search_urls)} relevant URLs. Crawling top websites...'})}\n\n"
-
-            # Step 4: Crawl
+            # Check if we can reuse the conversation cache (bypass SerpAPI search and crawling)
+            needs_new_search = intent_data.get("needs_new_search", True)
             crawled_docs = []
-            for rank, item in enumerate(search_urls[:6]):
-                url = item.get("link")
-                if not url:
-                    continue
-                yield f"data: {json.dumps({'event': 'progress', 'message': f'Crawling and summarizing: {urllib.parse.urlparse(url).netloc}...'})}\n\n"
-                
-                cached = db.query(CrawledSource).filter(CrawledSource.url == url).first()
-                if cached:
-                    crawled_docs.append({
-                        "url": cached.url,
-                        "domain": cached.domain,
-                        "title": cached.title,
-                        "page_content": cached.page_content,
-                        "summary": cached.summary,
-                        "publication_date": cached.publication_date.isoformat() if cached.publication_date else None,
-                        "search_rank": rank + 1
-                    })
-                else:
-                    crawl_data = await crawl_url(url)
-                    processed = process_and_summarize(crawl_data["body_text"], crawl_data["title"])
-                    domain = urllib.parse.urlparse(url).netloc
-                    
-                    new_source = CrawledSource(
-                        url=url,
-                        domain=domain,
-                        title=crawl_data["title"],
-                        page_content=crawl_data["body_text"],
-                        summary=processed.get("summary", ""),
-                        keywords=processed.get("keywords", []),
-                        search_rank=rank + 1
-                    )
-                    db.add(new_source)
-                    try:
-                        db.commit()
-                    except Exception:
-                        db.rollback()
 
-                    crawled_docs.append({
-                        "url": url,
-                        "domain": domain,
-                        "title": crawl_data["title"],
-                        "page_content": crawl_data["body_text"],
-                        "summary": processed.get("summary", ""),
-                        "publication_date": None,
-                        "search_rank": rank + 1
-                    })
+            if not needs_new_search and request.conversation_id:
+                yield f"data: {json.dumps({'event': 'progress', 'message': 'Loading previously crawled sources from cache...'})}\n\n"
+                crawled_docs = get_conversation_sources(db, request.conversation_id)
+
+            if not crawled_docs:
+                needs_new_search = True  # Force new search if no cached docs exist
+                
+                # Step 3: Web Search (Multi-Query Search Expansion)
+                search_msg = f"Executing Google search for {intent.replace('_', ' ')}..."
+                yield f"data: {json.dumps({'event': 'progress', 'message': search_msg})}\n\n"
+                
+                search_queries = intent_data.get("search_queries")
+                if not search_queries:
+                    search_queries = [intent_data.get("search_query", request.message)]
+                    
+                all_search_urls = []
+                seen_links = set()
+                for sq in search_queries[:2]:  # Limit to top 2 queries for speed
+                    yield f"data: {json.dumps({'event': 'progress', 'message': f'Expanding search: {sq}'})}\n\n"
+                    urls = search_web(sq)
+                    for item in urls:
+                        link = item.get("link")
+                        if link and link not in seen_links:
+                            seen_links.add(link)
+                            all_search_urls.append(item)
+
+                search_record = Search(conversation_id=conv_id, query=", ".join(search_queries), results=all_search_urls)
+                db.add(search_record)
+                db.commit()
+
+                yield f"data: {json.dumps({'event': 'progress', 'message': f'Discovered {len(all_search_urls)} unique URLs. Crawling top websites...'})}\n\n"
+
+                # Step 4: Crawl
+                for rank, item in enumerate(all_search_urls[:8]):
+                    url = item.get("link")
+                    if not url:
+                        continue
+                    yield f"data: {json.dumps({'event': 'progress', 'message': f'Crawling and summarizing: {urllib.parse.urlparse(url).netloc}...'})}\n\n"
+                    
+                    cached = db.query(CrawledSource).filter(CrawledSource.url == url).first()
+                    if cached:
+                        crawled_docs.append({
+                            "url": cached.url,
+                            "domain": cached.domain,
+                            "title": cached.title,
+                            "page_content": cached.page_content,
+                            "summary": cached.summary,
+                            "publication_date": cached.publication_date.isoformat() if cached.publication_date else None,
+                            "search_rank": rank + 1
+                        })
+                    else:
+                        crawl_data = await crawl_url(url)
+                        processed = process_and_summarize(crawl_data["body_text"], crawl_data["title"])
+                        domain = urllib.parse.urlparse(url).netloc
+                        
+                        new_source = CrawledSource(
+                            url=url,
+                            domain=domain,
+                            title=crawl_data["title"],
+                            page_content=crawl_data["body_text"],
+                            summary=processed.get("summary", ""),
+                            keywords=processed.get("keywords", []),
+                            search_rank=rank + 1
+                        )
+                        db.add(new_source)
+                        try:
+                            db.commit()
+                        except Exception:
+                            db.rollback()
+
+                        crawled_docs.append({
+                            "url": url,
+                            "domain": domain,
+                            "title": crawl_data["title"],
+                            "page_content": crawl_data["body_text"],
+                            "summary": processed.get("summary", ""),
+                            "publication_date": None,
+                            "search_rank": rank + 1
+                        })
 
             # Step 5: Ranking
             yield f"data: {json.dumps({'event': 'progress', 'message': 'Ranking source relevance (Semantic Similarity + Freshness + Authority)...'})}\n\n"

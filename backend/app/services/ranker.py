@@ -42,20 +42,43 @@ def cosine_similarity(v1, v2) -> float:
         return 0.0
     return dot / (mag1 * mag2)
 
-def get_embedding(text: str) -> list:
-    """Gets text embedding from Gemini API."""
-    if not GEMINI_API_KEY:
-        return []
-    try:
-        result = genai.embed_content(
-            model="models/text-embedding-004",
-            content=text,
-            task_type="retrieval_document"
-        )
-        return result["embedding"]
-    except Exception as e:
-        logger.error(f"Failed to generate embedding: {e}")
-        return []
+def get_tf_cosine_similarity(query: str, text: str) -> float:
+    """Calculates term frequency cosine similarity between query and text in pure Python."""
+    if not text or not query:
+        return 0.0
+        
+    import re
+    query_words = re.findall(r'\b\w+\b', query.lower())
+    text_words = re.findall(r'\b\w+\b', text.lower())
+    
+    # Filter out very short tokens to reduce noise
+    query_words = [w for w in query_words if len(w) > 2]
+    text_words = [w for w in text_words if len(w) > 2]
+    
+    if not query_words or not text_words:
+        return 0.0
+        
+    from collections import Counter
+    q_counts = Counter(query_words)
+    t_counts = Counter(text_words)
+    
+    all_words = set(q_counts.keys()).union(set(t_counts.keys()))
+    
+    dot = 0.0
+    mag_q = 0.0
+    mag_t = 0.0
+    
+    for word in all_words:
+        q_val = q_counts.get(word, 0)
+        t_val = t_counts.get(word, 0)
+        dot += q_val * t_val
+        mag_q += q_val * q_val
+        mag_t += t_val * t_val
+        
+    if mag_q * mag_t == 0:
+        return 0.0
+        
+    return dot / (math.sqrt(mag_q) * math.sqrt(mag_t))
 
 def calculate_freshness(pub_date_str: str) -> float:
     """Calculates freshness score (0.0 to 1.0) using exponential decay."""
@@ -119,25 +142,14 @@ def rank_sources(query: str, sources: list) -> list:
     Each source is a dict containing: url, title, page_content, summary, publication_date, search_rank.
     """
     logger.info(f"Ranking {len(sources)} sources for query '{query}'")
-    query_emb = None
-    if GEMINI_API_KEY:
-        query_emb = get_embedding(query)
-        
     ranked_results = []
     
     for src in sources:
-        # 1. Semantic Similarity
+        # 1. Semantic Similarity using pure-Python TF Cosine Similarity
         semantic_score = 0.0
         text_for_embed = src.get("summary", "") or src.get("page_content", "") or ""
         
-        if query_emb and text_for_embed:
-            doc_emb = get_embedding(text_for_embed[:1500])  # Embed summary/top portion
-            if doc_emb:
-                semantic_score = cosine_similarity(query_emb, doc_emb)
-            else:
-                semantic_score = get_keyword_overlap_score(query, text_for_embed)
-        else:
-            semantic_score = get_keyword_overlap_score(query, text_for_embed)
+        semantic_score = get_tf_cosine_similarity(query, text_for_embed)
             
         # Keep semantic score between 0.0 and 1.0
         semantic_score = max(0.0, min(1.0, semantic_score))
