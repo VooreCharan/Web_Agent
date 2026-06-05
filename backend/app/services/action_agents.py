@@ -1,15 +1,11 @@
 import json
 import logging
-import google.generativeai as genai
-from ..config import GEMINI_API_KEY
+from .grok import GROK_API_KEY, call_grok_chat
 
 logger = logging.getLogger(__name__)
 
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-
 def extract_actions(intent: str, source_contents: list) -> list:
-    """Uses Gemini to parse and extract structured actions (jobs, products, events, services) from crawled source contents."""
+    """Uses Grok to parse and extract structured actions (jobs, products, events, services) from crawled source contents."""
     if not source_contents:
         return []
 
@@ -99,19 +95,26 @@ def extract_actions(intent: str, source_contents: list) -> list:
     else:
         return []
 
-    if not GEMINI_API_KEY:
-        logger.warning(f"No GEMINI_API_KEY. Generating mock actions for {intent}.")
+    if not GROK_API_KEY:
+        logger.warning(f"No GROK_API_KEY. Generating mock actions for {intent}.")
         return get_mock_actions(intent, source_contents)
 
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        response = model.generate_content(
-            prompt,
-            generation_config={"response_mime_type": "application/json"}
-        )
-        return json.loads(response.text.strip())
+        response_text = call_grok_chat(prompt, json_mode=True)
+        res = json.loads(response_text)
+        if isinstance(res, dict):
+            # If the LLM wrapped the list in a dictionary (e.g. {"jobs": [...]}), find the list
+            for val in res.values():
+                if isinstance(val, list):
+                    return val
+            # If no list is found, wrap the dictionary itself in a list
+            return [res]
+        elif isinstance(res, list):
+            return res
+        else:
+            return []
     except Exception as e:
-        logger.error(f"Failed to extract actions using Gemini: {e}. Falling back to mock actions.")
+        logger.error(f"Failed to extract actions using Grok: {e}. Falling back to mock actions.")
         return get_mock_actions(intent, source_contents)
 
 def get_mock_actions(intent: str, source_contents: list) -> list:
@@ -185,7 +188,7 @@ def get_mock_actions(intent: str, source_contents: list) -> list:
     return actions
 
 def generate_document(doc_type: str, action_data: dict, user_details: str = None) -> str:
-    """Generates a cover letter or resume tailored to a job action."""
+    """Generates a cover letter or resume tailored to a job action using Grok."""
     job_title = action_data.get("job_title", "Software Developer")
     company = action_data.get("company", "Target Company")
     location = action_data.get("location", "Remote")
@@ -193,7 +196,7 @@ def generate_document(doc_type: str, action_data: dict, user_details: str = None
     
     user_info = user_details or "An experienced full-stack developer with 3 years of FastAPI, PostgreSQL, and React knowledge."
     
-    if not GEMINI_API_KEY:
+    if not GROK_API_KEY:
         if doc_type == "cover_letter":
             return f"""[Your Name]
 [Your Contact Details]
@@ -258,9 +261,8 @@ Bachelor of Science in Computer Science
     Write the response in standard text, well-structured and ready to use. Do not include markdown headers inside the document text if you write cover letters. Make it sound professional, confident, and tailored directly to the company's requirements.
     """
     try:
-        model = genai.GenerativeModel("gemini-1.5-pro")
-        response = model.generate_content(prompt)
-        return response.text.strip()
+        response_text = call_grok_chat(prompt, json_mode=False)
+        return response_text
     except Exception as e:
-        logger.error(f"Failed to generate document with Gemini: {e}")
+        logger.error(f"Failed to generate document with Grok: {e}")
         return "Failed to generate document. Please ensure your API credentials are correct."

@@ -1,13 +1,10 @@
 import re
 import logging
 from collections import Counter
-import google.generativeai as genai
-from ..config import GEMINI_API_KEY
+import json
+from .grok import GROK_API_KEY, call_grok_chat
 
 logger = logging.getLogger(__name__)
-
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
 
 def chunk_text(text: str, chunk_size: int = 1200, overlap: int = 200) -> list:
     """Splits text into overlapping character chunks."""
@@ -52,11 +49,11 @@ def heuristic_summarization(text: str) -> dict:
     }
 
 def process_and_summarize(text: str, title: str) -> dict:
-    """Generates a brief summary and extracts keywords from crawled content."""
+    """Generates a brief summary and extracts keywords from crawled content using Grok."""
     if not text:
         return {"summary": "Empty page", "keywords": []}
 
-    if not GEMINI_API_KEY:
+    if not GROK_API_KEY:
         return heuristic_summarization(text)
 
     # Limit context size sent for summary to first 6000 characters
@@ -75,13 +72,8 @@ def process_and_summarize(text: str, title: str) -> dict:
     }}
     """
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        response = model.generate_content(
-            prompt,
-            generation_config={"response_mime_type": "application/json"}
-        )
-        import json
-        return json.loads(response.text.strip())
+        response_text = call_grok_chat(prompt, json_mode=True)
+        return json.loads(response_text)
     except Exception as e:
-        logger.error(f"Gemini process_and_summarize failed: {e}. Using fallback.")
+        logger.error(f"Grok process_and_summarize failed: {e}. Using fallback.")
         return heuristic_summarization(text)

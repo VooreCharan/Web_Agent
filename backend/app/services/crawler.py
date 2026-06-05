@@ -97,7 +97,7 @@ async def crawl_url(url: str) -> dict:
         return {
             "title": "Mock Website Result",
             "headings": ["Overview", "Details"],
-            "body_text": f"This is scraped mock content representing crawled data from the URL: {url}. In a production scenario with live credentials, this page content is fully extracted, chunked, ranked, and referenced inside the generative Gemini answer.",
+            "body_text": f"This is scraped mock content representing crawled data from the URL: {url}. In a production scenario with live credentials, this page content is fully extracted, chunked, ranked, and referenced inside the generative Grok/Groq answer.",
             "links": [],
             "publication_date": "2026-06-01"
         }

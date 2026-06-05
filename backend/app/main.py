@@ -16,7 +16,7 @@ from .services.search import search_web
 from .services.crawler import crawl_url
 from .services.processor import process_and_summarize
 from .services.ranker import rank_sources
-from .services.answer import generate_answer
+from .services.answer import generate_answer, generate_direct_conversational_answer
 from .services.action_agents import extract_actions, generate_document
 
 # Setup Logging
@@ -61,7 +61,16 @@ async def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
 
         # Get historical messages for context
         history = db.query(Message).filter(Message.conversation_id == conv_id).order_by(Message.created_at.asc()).all()
-        history_list = [{"role": msg.role, "content": msg.content} for msg in history]
+        history_list = []
+        for msg in history:
+            content = msg.content
+            if msg.role == "assistant":
+                actions = db.query(Action).filter(Action.message_id == msg.id).all()
+                if actions:
+                    content += "\n\n[System Data - Discovered Listings Reference]:\n"
+                    for idx, act in enumerate(actions):
+                        content += f"- Listing [{idx+1}]: {json.dumps(act.action_data)}\n"
+            history_list.append({"role": msg.role, "content": content})
 
         # Save User Message
         user_msg = Message(
@@ -76,6 +85,7 @@ async def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
         intent_data = detect_intent(request.message, history_list)
         intent = intent_data.get("intent", "general_information")
         actionable = intent_data.get("actionable", False)
+        requires_search = intent_data.get("requires_search", False)
         entities = intent_data.get("entities", {})
 
         # Update user message details
@@ -83,9 +93,34 @@ async def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
         user_msg.entities = entities
         db.commit()
 
+        if not requires_search:
+            # Direct conversational response
+            answer_data = generate_direct_conversational_answer(request.message, history_list)
+            
+            # Save Assistant Message
+            assistant_msg = Message(
+                conversation_id=conv_id,
+                role="assistant",
+                content=answer_data["answer"],
+                intent=intent,
+                actionable=False,
+                action_type=None
+            )
+            db.add(assistant_msg)
+            db.commit()
+            db.refresh(assistant_msg)
+            
+            return ChatResponse(
+                conversation_id=conv_id,
+                intent=intent,
+                actionable=False,
+                answer=answer_data["answer"],
+                sources=[],
+                actions=[]
+            )
+
         # 3. SerpAPI Web Search
-        # Enhance query with entities if possible
-        search_query = request.message
+        search_query = intent_data.get("contextualized_query", request.message)
         if intent == "job_search" and entities.get("role"):
             role = entities.get("role")
             loc = entities.get("location", "")
@@ -184,6 +219,9 @@ async def chat_endpoint(request: ChatRequest, db: Session = Depends(get_db)):
         if actionable:
             extracted_listings = extract_actions(intent, ranked_docs)
             for item in extracted_listings:
+                if not isinstance(item, dict):
+                    logger.warning(f"Skipping non-dict action item of type {type(item)}: {item}")
+                    continue
                 act = Action(
                     conversation_id=conv_id,
                     message_id=assistant_msg.id,
@@ -246,7 +284,16 @@ async def chat_stream_endpoint(request: ChatRequest, db: Session = Depends(get_d
                     return
 
             history = db.query(Message).filter(Message.conversation_id == conv_id).order_by(Message.created_at.asc()).all()
-            history_list = [{"role": msg.role, "content": msg.content} for msg in history]
+            history_list = []
+            for msg in history:
+                content = msg.content
+                if msg.role == "assistant":
+                    actions = db.query(Action).filter(Action.message_id == msg.id).all()
+                    if actions:
+                        content += "\n\n[System Data - Discovered Listings Reference]:\n"
+                        for idx, act in enumerate(actions):
+                            content += f"- Listing [{idx+1}]: {json.dumps(act.action_data)}\n"
+                history_list.append({"role": msg.role, "content": content})
 
             user_msg = Message(conversation_id=conv_id, role="user", content=request.message)
             db.add(user_msg)
@@ -257,16 +304,44 @@ async def chat_stream_endpoint(request: ChatRequest, db: Session = Depends(get_d
             intent_data = detect_intent(request.message, history_list)
             intent = intent_data.get("intent", "general_information")
             actionable = intent_data.get("actionable", False)
+            requires_search = intent_data.get("requires_search", False)
             entities = intent_data.get("entities", {})
 
             user_msg.intent = intent
             user_msg.entities = entities
             db.commit()
 
+            if not requires_search:
+                yield f"data: {json.dumps({'event': 'progress', 'message': 'Formulating conversational response...'})}\n\n"
+                answer_data = generate_direct_conversational_answer(request.message, history_list)
+                
+                assistant_msg = Message(
+                    conversation_id=conv_id,
+                    role="assistant",
+                    content=answer_data["answer"],
+                    intent=intent,
+                    actionable=False,
+                    action_type=None
+                )
+                db.add(assistant_msg)
+                db.commit()
+                db.refresh(assistant_msg)
+                
+                final_payload = {
+                    "conversation_id": conv_id,
+                    "intent": intent,
+                    "actionable": False,
+                    "answer": answer_data["answer"],
+                    "sources": [],
+                    "actions": []
+                }
+                yield f"data: {json.dumps({'event': 'complete', 'data': final_payload})}\n\n"
+                return
+
             # Step 3: Web Search
             search_msg = f"Executing Google search for {intent.replace('_', ' ')}..."
             yield f"data: {json.dumps({'event': 'progress', 'message': search_msg})}\n\n"
-            search_query = request.message
+            search_query = intent_data.get("contextualized_query", request.message)
             if intent == "job_search" and entities.get("role"):
                 search_query = f"{entities.get('role')} jobs {entities.get('location', '')}".strip()
             elif intent == "product_search" and entities.get("product"):
@@ -355,6 +430,9 @@ async def chat_stream_endpoint(request: ChatRequest, db: Session = Depends(get_d
                 yield f"data: {json.dumps({'event': 'progress', 'message': action_msg})}\n\n"
                 extracted_listings = extract_actions(intent, ranked_docs)
                 for item in extracted_listings:
+                    if not isinstance(item, dict):
+                        logger.warning(f"Skipping non-dict action item of type {type(item)}: {item}")
+                        continue
                     act = Action(
                         conversation_id=conv_id,
                         message_id=assistant_msg.id,
@@ -406,8 +484,17 @@ def generate_doc_endpoint(request: DocRequest, db: Session = Depends(get_db)):
     if action.action_type != "job":
         raise HTTPException(status_code=400, detail="Document generation only supported for job listings")
 
+    data = action.action_data
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except Exception:
+            pass
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid action data format stored in database")
+
     # Generate document content
-    doc_content = generate_document(request.doc_type, action.action_data, request.user_details)
+    doc_content = generate_document(request.doc_type, data, request.user_details)
     
     # Save/update document info in action data if necessary
     action.status = "document_generated"
@@ -449,14 +536,23 @@ def get_conversation_endpoint(conversation_id: str, db: Session = Depends(get_db
     for msg in messages:
         # Get actions associated with the assistant message
         actions = db.query(Action).filter(Action.message_id == msg.id).all()
-        act_res = [
-            ActionResponse(
+        act_res = []
+        for act in actions:
+            data = act.action_data
+            if isinstance(data, str):
+                try:
+                    data = json.loads(data)
+                except Exception:
+                    pass
+            if not isinstance(data, dict):
+                logger.warning(f"Skipping invalid Action {act.id} with action_data of type {type(data)}")
+                continue
+            act_res.append(ActionResponse(
                 id=act.id,
                 action_type=act.action_type,
-                action_data=act.action_data,
+                action_data=data,
                 status=act.status
-            ) for act in actions
-        ]
+            ))
         
         message_responses.append(MessageResponse(
             id=msg.id,
@@ -480,17 +576,26 @@ def get_conversation_endpoint(conversation_id: str, db: Session = Depends(get_db
 def get_jobs_endpoint(db: Session = Depends(get_db)):
     """Get all extracted/discovered jobs across all threads."""
     jobs = db.query(Action).filter(Action.action_type == "job").order_by(Action.created_at.desc()).all()
-    return [
-        {
+    res = []
+    for job in jobs:
+        data = job.action_data
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except Exception:
+                pass
+        if not isinstance(data, dict):
+            continue
+        res.append({
             "id": job.id,
-            "job_title": job.action_data.get("job_title"),
-            "company": job.action_data.get("company"),
-            "location": job.action_data.get("location"),
-            "salary": job.action_data.get("salary"),
-            "skills": job.action_data.get("skills", []),
-            "job_url": job.action_data.get("job_url"),
-            "posted_date": job.action_data.get("posted_date"),
+            "job_title": data.get("job_title"),
+            "company": data.get("company"),
+            "location": data.get("location"),
+            "salary": data.get("salary"),
+            "skills": data.get("skills", []),
+            "job_url": data.get("job_url"),
+            "posted_date": data.get("posted_date"),
             "status": job.status,
             "conversation_id": job.conversation_id
-        } for job in jobs
-    ]
+        })
+    return res
